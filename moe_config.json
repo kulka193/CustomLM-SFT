@@ -4,15 +4,16 @@
     "d_ff": 2048,
     "num_layers": 16,
     "num_experts": 16,
-    "block_size": 2048,
-    "batch_size": 8,
+    "block_size": 16384,
+    "batch_size": 1,
     "max_iters": 1400000,
     "num_heads": 16,
+    "rope_theta": 50000,
     "log_interval": 25000,
     "eval_iters": 100,
     "gradient_acc_steps": 4,
     "lr": 1e-4,
-    "resume_training": true,
+    "resume_training": false,
     "load_ckpt": "./model_ckpt_8_15_26/ckpt_dist_bf16_1250000.pt",
-    "ckpt_num": 1250000
+    "ckpt_num": 0
 }

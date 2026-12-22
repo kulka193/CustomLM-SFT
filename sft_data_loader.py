@@ -342,6 +342,7 @@ def load_commonsense(cache_dir: str) -> list[dict]:
         answer_key = ex.get("answerKey", "").strip()
         choices_dict = ex.get("choices", {})
         context = ""
+        answer = ""  # unmatched answerKey skips the example below
         assert isinstance(choices_dict["label"], list) and isinstance(choices_dict["text"], list)
         for i in range(len(choices_dict["label"])):
             context = context + f"({choices_dict["label"][i]}) {choices_dict["text"][i]} \n" 

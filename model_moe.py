@@ -5,6 +5,18 @@ import numpy as np
 import os
 from torch.nn.attention import sdpa_kernel, SDPBackend
 
+class RMSNorm(nn.Module):
+    def __init__(self, d_model, eps=1e-5):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(d_model))
+
+    def forward(self, x):
+        # RMSNorm: rescale by root mean square, no mean centering or bias
+        x_float = x.float()
+        x_norm = x_float * torch.rsqrt(x_float.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (x_norm * self.weight.float()).to(dtype=x.dtype)
+
 class Expert(nn.Module):
     def __init__(self, d_model, d_ff, dropout=0.1):
         super().__init__()
@@ -61,13 +73,14 @@ class Router(nn.Module):
         ).sum(dim=(0, 1, 2)) / (denominator * self.top_k)
         avg_prob_per_expert = (probs * valid.unsqueeze(-1)).sum(dim=(0, 1)) / denominator
         aux_loss = self.num_experts * torch.sum(tokens_per_expert * avg_prob_per_expert)
-        # lightweight diagnostics
+        # lightweight diagnostics, kept as tensors so the hot path
+        # does not synchronize the GPU; get_router_stats() converts
         with torch.no_grad():
             usage = tokens_per_expert.detach()
             self.last_stats = {
-                "min": usage.min().item(),
-                "max": usage.max().item(),
-                "cv": (usage.std() / usage.mean().clamp_min(1e-8)).item(),
+                "min": usage.min(),
+                "max": usage.max(),
+                "cv": usage.std() / usage.mean().clamp_min(1e-8),
             }
         return topk_indices, topk_weights, aux_loss
     
@@ -115,19 +128,36 @@ class MoELayer(nn.Module):
 
 
 class MultiHeadAttention(nn.Module):
-    def __init__(self, d_model, num_heads, dropout=0.1):
+    def __init__(self, d_model, num_heads, dropout=0.1, max_seq_len=2048, rope_theta=50000.0):
         super().__init__()
         assert d_model % num_heads == 0
         self.d_model = d_model
         self.num_heads = num_heads
         self.d_k = d_model // num_heads
+        assert self.d_k % 2 == 0  # RoPE rotates dimension pairs
 
         # Fused QKV projection to speed up compute
         self.c_attn = nn.Linear(d_model, 3 * d_model)
         self.out_linear = nn.Linear(d_model, d_model)
         self.dropout = dropout
 
-    def forward(self, x, is_causal=True):
+        # RoPE: precompute cos/sin for every position up to max_seq_len
+        inv_freq = 1.0 / (rope_theta ** (torch.arange(0, self.d_k, 2).float() / self.d_k))
+        positions = torch.arange(max_seq_len).float()
+        freqs = torch.outer(positions, inv_freq)  # (max_seq_len, d_k / 2)
+        emb = torch.cat((freqs, freqs), dim=-1)  # (max_seq_len, d_k)
+        self.register_buffer("rope_cos", emb.cos(), persistent=False)
+        self.register_buffer("rope_sin", emb.sin(), persistent=False)
+
+    def apply_rope(self, x, seq_len):
+        # x shape: (batch_size, num_heads, seq_len, d_k)
+        cos = self.rope_cos[:seq_len].view(1, 1, seq_len, self.d_k).to(dtype=x.dtype)
+        sin = self.rope_sin[:seq_len].view(1, 1, seq_len, self.d_k).to(dtype=x.dtype)
+        x_half = self.d_k // 2
+        x_rotated = torch.cat((-x[..., x_half:], x[..., :x_half]), dim=-1)
+        return x * cos + x_rotated * sin
+
+    def forward(self, x, is_causal=True, attn_mask=None):
         batch_size, seq_len, _ = x.shape
 
         # Compute Q, K, V in a single matrix multiplication, then split
@@ -137,6 +167,10 @@ class MultiHeadAttention(nn.Module):
         q = q.view(batch_size, seq_len, self.num_heads, self.d_k).transpose(1, 2)
         k = k.view(batch_size, seq_len, self.num_heads, self.d_k).transpose(1, 2)
         v = v.view(batch_size, seq_len, self.num_heads, self.d_k).transpose(1, 2)
+
+        # Apply RoPE to Q and K only, V is left untouched
+        q = self.apply_rope(q, seq_len)
+        k = self.apply_rope(k, seq_len)
 
         # Use PyTorch SDPA instead of manual attention implementation for better performance and memory efficiency
         
@@ -148,19 +182,20 @@ class MultiHeadAttention(nn.Module):
         #with torch.backends.cuda.sdp_kernel(enable_flash=True, enable_math=True, enable_mem_efficient=True):
             context = F.scaled_dot_product_attention(
                 q, k, v,
-                attn_mask=None,
+                attn_mask=attn_mask,
                 dropout_p=self.dropout if self.training else 0.0,
-                is_causal=is_causal
+                # explicit mask already encodes causality
+                is_causal=is_causal and attn_mask is None
             )
         context = context.transpose(1, 2).contiguous().view(batch_size, seq_len, self.d_model)
         return self.out_linear(context)
 
 class TransformerBlock(nn.Module):
-    def __init__(self, d_model, num_heads, d_ff, num_experts, top_k=2, dropout=0.1, use_moe=True):
+    def __init__(self, d_model, num_heads, d_ff, num_experts, top_k=2, dropout=0.1, use_moe=True, max_seq_len=2048, rope_theta=50000.0):
         super().__init__()
-        self.ln1 = nn.LayerNorm(d_model)
-        self.attn = MultiHeadAttention(d_model, num_heads, dropout)
-        self.ln2 = nn.LayerNorm(d_model)
+        self.ln1 = RMSNorm(d_model)
+        self.attn = MultiHeadAttention(d_model, num_heads, dropout, max_seq_len=max_seq_len, rope_theta=rope_theta)
+        self.ln2 = RMSNorm(d_model)
         self.use_moe = use_moe
         if use_moe:
             self.moe = MoELayer(d_model, d_ff, num_experts, top_k, dropout)
@@ -172,8 +207,8 @@ class TransformerBlock(nn.Module):
                 nn.Linear(d_ff, d_model)
             )
 
-    def forward(self, x, is_causal=True, valid_mask=None):
-        attn_out = self.attn(self.ln1(x), is_causal=is_causal)
+    def forward(self, x, is_causal=True, valid_mask=None, attn_mask=None):
+        attn_out = self.attn(self.ln1(x), is_causal=is_causal, attn_mask=attn_mask)
         x = x + attn_out
         if self.use_moe:
             moe_out, aux_loss = self.moe(self.ln2(x), valid_mask=valid_mask)
@@ -184,15 +219,16 @@ class TransformerBlock(nn.Module):
             return x, x.new_zeros(1).squeeze() #torch.tensor(0.0, device=x.device)
 
 class MoETransformer(nn.Module):
-    def __init__(self, vocab_size, d_model, num_heads, d_ff, num_layers, num_experts, max_seq_len=512, top_k=2, dropout=0.1):
+    def __init__(self, vocab_size, d_model, num_heads, d_ff, num_layers, num_experts, max_seq_len=512, top_k=2, dropout=0.1, rope_theta=50000.0):
         super().__init__()
         self.token_emb = nn.Embedding(vocab_size, d_model)
-        self.pos_emb = nn.Embedding(max_seq_len, d_model)
+        # No learned positional embedding, position comes from RoPE in attention
         self.blocks = nn.ModuleList([TransformerBlock(d_model, num_heads, d_ff, num_experts, top_k, dropout,
-                                    use_moe=(i != 0 and i != num_layers - 1))  # dense first + last
+                                    use_moe=(i != 0 and i != num_layers - 1),  # dense first + last
+                                    max_seq_len=max_seq_len, rope_theta=rope_theta)
                                     for i in range(num_layers)])
 
-        self.ln_f = nn.LayerNorm(d_model)
+        self.ln_f = RMSNorm(d_model)
         self.head = nn.Linear(d_model, vocab_size, bias=False)
         # Weight Tying: share weights between embedding and output layer
         self.head.weight = self.token_emb.weight
@@ -200,13 +236,28 @@ class MoETransformer(nn.Module):
 
     def forward(self, idx, valid_mask=None):
         batch_size, seq_len = idx.shape
-        positions = torch.arange(0, seq_len, device=idx.device).unsqueeze(0)
-        x = self.token_emb(idx) + self.pos_emb(positions)
+        x = self.token_emb(idx)
+
+        attn_mask = None
+        if valid_mask is not None:
+            # Mask padded keys so real tokens never attend to padding.
+            # Pad queries may still attend to valid keys, which keeps
+            # their attention rows non-empty (no NaNs); their outputs
+            # are ignored downstream via labels/valid_mask.
+            valid = valid_mask.to(device=idx.device, dtype=torch.bool)
+            causal = torch.ones(seq_len, seq_len, dtype=torch.bool, device=idx.device).tril()
+            attn_mask = causal.view(1, 1, seq_len, seq_len) & valid.view(batch_size, 1, 1, seq_len)
 
         total_aux_loss = 0
+        num_moe_layers = 0
         for block in self.blocks:
-            x, aux_loss = block(x, is_causal=True, valid_mask=valid_mask)
+            x, aux_loss = block(x, is_causal=True, valid_mask=valid_mask, attn_mask=attn_mask)
             total_aux_loss += aux_loss
+            if block.use_moe:
+                num_moe_layers += 1
+        # Average over MoE layers so the aux weight does not scale with depth
+        if num_moe_layers > 0:
+            total_aux_loss = total_aux_loss / num_moe_layers
 
         x = self.ln_f(x)
         logits = self.head(x)
@@ -221,7 +272,8 @@ class MoETransformer(nn.Module):
 
         for i, block in enumerate(self.blocks):
             if block.use_moe and hasattr(block.moe.router, "last_stats"):
-                s = block.moe.router.last_stats
+                # convert to floats only here, outside the training hot path
+                s = {k: v.item() for k, v in block.moe.router.last_stats.items()}
                 stats.append((i, s))
 
         return stats

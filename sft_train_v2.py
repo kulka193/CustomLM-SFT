@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, json, math, os, random
+import argparse, json, math, os, pickle, random
 from collections import Counter
 
 import numpy as np
@@ -9,7 +9,7 @@ import tiktoken
 from accelerate import Accelerator
 from accelerate.utils import DistributedDataParallelKwargs
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
+from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, LinearLR, SequentialLR
 from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
 from tqdm import tqdm
 
@@ -208,7 +208,8 @@ def build_model(cfg):
     return MoETransformer(
         vocab_size=m["vocab_size"], d_model=m["d_model"], num_heads=m["num_heads"],
         d_ff=m["d_ff"], num_layers=m["num_layers"], num_experts=m["num_experts"],
-        max_seq_len=m["block_size"], top_k=m.get("top_k", 2), dropout=m["dropout"]
+        max_seq_len=m["block_size"], top_k=m.get("top_k", 2), dropout=m["dropout"],
+        rope_theta=m.get("rope_theta", 50000)
     )
 
 
@@ -227,12 +228,54 @@ def build_scheduler(optimizer, tc):
     max_iters = int(tc["max_iters"])
     warmup = min(int(tc["warmup_iters"]), max_iters - 1)
     lr, min_lr = float(tc["lr"]), float(tc["min_lr"])
+    max_sup = int(tc.get("max_sup_tokens", 0))
+    if max_sup > 0:
+        # Token-based schedule: training stops at max_sup_tokens, which
+        # happens long before max_iters, so decay over supervised-token
+        # progress instead of steps. The loop updates
+        # scheduler.token_progress["fraction"] before each scheduler.step().
+        warmup_tokens = int(tc.get("warmup_sup_tokens", 0))
+        warmup_frac = min(warmup_tokens / max_sup, 0.5) if warmup_tokens > 0 else 0.0
+        min_ratio = min_lr / lr
+        progress = {"fraction": 0.0}
+
+        def lr_lambda(_step):
+            frac = min(max(progress["fraction"], 0.0), 1.0)
+            if warmup_frac > 0 and frac < warmup_frac:
+                start = max(min_ratio, 0.01)
+                return start + (1.0 - start) * (frac / warmup_frac)
+            cosine_frac = (frac - warmup_frac) / max(1.0 - warmup_frac, 1e-8)
+            return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * cosine_frac))
+
+        scheduler = LambdaLR(optimizer, lr_lambda)
+        scheduler.token_progress = progress
+        return scheduler
     if warmup <= 0:
         return CosineAnnealingLR(optimizer, T_max=max_iters, eta_min=min_lr)
     warm = LinearLR(optimizer, start_factor=max(min_lr/lr, 0.01),
                     end_factor=1.0, total_iters=warmup)
     cosine = CosineAnnealingLR(optimizer, T_max=max(1, max_iters-warmup), eta_min=min_lr)
     return SequentialLR(optimizer, [warm, cosine], milestones=[warmup])
+
+
+def get_rng_state():
+    # Stored as byte tensors so weights_only=True checkpoint loads still work
+    return {
+        "python": torch.ByteTensor(list(pickle.dumps(random.getstate()))),
+        "numpy": torch.ByteTensor(list(pickle.dumps(np.random.get_state()))),
+        "torch": torch.get_rng_state(),
+        "torch_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
+    }
+
+
+def set_rng_state(rng_state):
+    if not rng_state:
+        return
+    random.setstate(pickle.loads(bytes(rng_state["python"].tolist())))
+    np.random.set_state(pickle.loads(bytes(rng_state["numpy"].tolist())))
+    torch.set_rng_state(rng_state["torch"])
+    if torch.cuda.is_available() and rng_state.get("torch_cuda"):
+        torch.cuda.set_rng_state_all(rng_state["torch_cuda"])
 
 
 def load_base(model, path):
@@ -272,6 +315,8 @@ def save_ckpt(
 ):
     accelerator.wait_for_everyone()
     if accelerator.is_main_process:
+        # Atomic write: a half-written checkpoint must never look complete
+        tmp_path = path + ".tmp"
         torch.save({
             "model": accelerator.unwrap_model(model).state_dict(),
             "optimizer": optimizer.state_dict(),
@@ -281,8 +326,10 @@ def save_ckpt(
             "lifetime_supervised_tokens": lifetime_sup_tokens,
             # Backward compatibility for existing checkpoint readers.
             "supervised_tokens": lifetime_sup_tokens,
+            "rng_state": get_rng_state(),
             "config": cfg,
-        }, path)
+        }, tmp_path)
+        os.replace(tmp_path, path)
         accelerator.print(f"saved {path}")
 
 
@@ -372,6 +419,8 @@ def main(config_path, seed):
             param_group["initial_lr"] = tc["lr"]
         # Build a NEW scheduler AFTER optimizer loading/LR override
         scheduler = build_scheduler(optimizer, tc)
+        if "rng_state" in state:
+            set_rng_state(state["rng_state"])
         lifetime_sup = int(state.get(
             "lifetime_supervised_tokens", state.get("supervised_tokens", 0)
         ))
@@ -396,8 +445,9 @@ def main(config_path, seed):
     max_sup = int(tc.get("max_sup_tokens", 0))
     log_every = int(tc.get("log_interval", 200))
     save_every = int(tc.get("save_interval", 5000))
-    aux_w = float(tc.get("aux_loss_weight", 1e-3))
-    recent_ce = recent_total = 0.0; recent_n = 0
+    aux_w = float(tc.get("aux_loss_weight", 1e-2))
+    # Accumulate detached tensors; materialize only at log interval
+    recent_ce = recent_total = None; recent_n = 0
     token_progress = max_sup > 0
     pbar = tqdm(
         total=max_sup if token_progress else max_iters,
@@ -419,25 +469,29 @@ def main(config_path, seed):
                     accelerator.clip_grad_norm_(model.parameters(), tc["grad_clip"])
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
-                if accelerator.sync_gradients:
-                    scheduler.step()
 
-                # Count globally across GPUs.
+                # Count globally across GPUs. This .item() still syncs
+                # every micro-batch; it is needed for the token-based
+                # LR schedule and the max_sup_tokens stop.
                 local_n = (y != IGNORE_INDEX).sum().to(accelerator.device)
                 batch_sup = int(accelerator.reduce(local_n, reduction="sum").item())
                 stage_sup += batch_sup
                 lifetime_sup += batch_sup
                 if token_progress:
                     pbar.update(batch_sup)
-                recent_ce += ce.detach().float().item()
-                recent_total += loss.detach().float().item()
+                if accelerator.sync_gradients:
+                    if hasattr(scheduler, "token_progress") and max_sup > 0:
+                        scheduler.token_progress["fraction"] = stage_sup / max_sup
+                    scheduler.step()
+                recent_ce = ce.detach().float() if recent_ce is None else recent_ce + ce.detach().float()
+                recent_total = loss.detach().float() if recent_total is None else recent_total + loss.detach().float()
                 recent_n += 1
 
             if accelerator.sync_gradients:
                 step += 1
                 if step % log_every == 0:
-                    train_ce = recent_ce / recent_n
-                    train_loss = recent_total / recent_n
+                    train_ce = (recent_ce / recent_n).item()
+                    train_loss = (recent_total / recent_n).item()
                     learning_rate = optimizer.param_groups[0]["lr"]
                     accelerator.print(
                         f"step={step:,} ce={train_ce:.4f} "
@@ -460,7 +514,7 @@ def main(config_path, seed):
                             "eval/perplexity": val_ppl,
                         }, step=step)
 
-                    recent_ce = recent_total = 0.0; recent_n = 0
+                    recent_ce = recent_total = None; recent_n = 0
 
                     router_stats = model.get_router_stats()
                     if accelerator.is_main_process and router_stats:
