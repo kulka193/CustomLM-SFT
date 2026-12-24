@@ -1,19 +1,69 @@
 {
-    "vocab_size": 50304,
-    "d_model": 768,
+    "aux_loss_weight": 0.01,
+    "batch_size": 4,
+    "beta1": 0.9,
+    "beta2": 0.95,
+    "block_size": 4096,
+    "checkpoint_tokens": 50000000,
     "d_ff": 2048,
-    "num_layers": 16,
-    "num_experts": 16,
-    "block_size": 16384,
-    "batch_size": 1,
-    "max_iters": 1400000,
-    "num_heads": 16,
-    "rope_theta": 50000,
-    "log_interval": 25000,
-    "eval_iters": 100,
+    "d_model": 768,
+    "data_dir": "./data",
+    "data_sources": [
+        {
+            "name": "fineweb_edu",
+            "suffix": "_fweb",
+            "weight": 0.55
+        },
+        {
+            "name": "cosmopedia_v2",
+            "suffix": "_cosmo",
+            "weight": 0.1
+        },
+        {
+            "name": "python_edu",
+            "suffix": "_pyedu",
+            "weight": 0.1
+        },
+        {
+            "name": "finemath4",
+            "suffix": "_fmath4",
+            "weight": 0.08
+        },
+        {
+            "name": "general_web",
+            "suffix": "_web",
+            "weight": 0.07
+        },
+        {
+            "name": "wiki_stack_books",
+            "suffix": "_rpj",
+            "weight": 0.05
+        },
+        {
+            "name": "ultratextbooks2",
+            "suffix": "_utb2",
+            "weight": 0.05
+        }
+    ],
+    "decay_tokens": 1000000000,
+    "dropout": 0.0,
+    "eval_interval": 5000,
+    "eval_iters": 20,
+    "grad_clip": 1.0,
     "gradient_acc_steps": 4,
-    "lr": 1e-4,
-    "resume_training": false,
-    "load_ckpt": "./model_ckpt_8_15_26/ckpt_dist_bf16_1250000.pt",
-    "ckpt_num": 0
+    "keep_checkpoints": 2,
+    "log_interval": 100,
+    "lr": 0.0004,
+    "min_lr": 4e-05,
+    "model_dir": "./checkpoints",
+    "num_experts": 16,
+    "num_heads": 16,
+    "num_layers": 16,
+    "rope_theta": 50000,
+    "seed": 1337,
+    "top_k": 2,
+    "total_tokens": 6500000000,
+    "vocab_size": 50304,
+    "warmup_steps": 900,
+    "weight_decay": 0.01
 }
