@@ -15,29 +15,14 @@
             "weight": 0.55
         },
         {
-            "name": "cosmopedia_v2",
-            "suffix": "_cosmo",
-            "weight": 0.1
-        },
-        {
-            "name": "python_edu",
-            "suffix": "_pyedu",
+            "name": "OpenWebText",
+            "suffix": "_owt",
             "weight": 0.1
         },
         {
             "name": "finemath4",
             "suffix": "_fmath4",
             "weight": 0.08
-        },
-        {
-            "name": "general_web",
-            "suffix": "_web",
-            "weight": 0.07
-        },
-        {
-            "name": "wiki_stack_books",
-            "suffix": "_rpj",
-            "weight": 0.05
         },
         {
             "name": "ultratextbooks2",
