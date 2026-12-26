@@ -13,6 +13,7 @@ import time
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from model_moe import MoETransformer
 
 try:
@@ -93,6 +94,34 @@ class AsyncMultiSourceDataLoader:
                 break
 
 
+class ChunkedCrossEntropy(torch.autograd.Function):
+    # Cross-entropy in fp32 chunks over flattened tokens, recomputing
+    # softmax in backward. Plain CE materializes fp32 logits + saved
+    # log-softmax (3.3GB each at 16K micro tokens) and OOMs a 40GB card;
+    # this caps CE temporaries at chunk x vocab (~0.4GB) and saves
+    # nothing fp32 for backward. Same mean loss/gradients as F.cross_entropy.
+    @staticmethod
+    def forward(ctx, logits, targets):
+        ctx.save_for_backward(logits, targets)
+        losses = [F.cross_entropy(logits[i:i+2048].float(), targets[i:i+2048], reduction='sum')
+                  for i in range(0, targets.numel(), 2048)]
+        return torch.stack(losses).sum() / targets.numel()
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        logits, targets = ctx.saved_tensors
+        grad_logits = torch.empty_like(logits)
+        for i in range(0, targets.numel(), 2048):
+            probs = F.softmax(logits[i:i+2048].float(), dim=-1)
+            probs[torch.arange(probs.size(0), device=probs.device), targets[i:i+2048]] -= 1.0
+            grad_logits[i:i+2048] = (probs * (grad_output / targets.numel())).to(logits.dtype)
+        return grad_logits, None
+
+
+def cross_entropy(logits, targets):
+    return ChunkedCrossEntropy.apply(logits.view(-1, logits.size(-1)), targets.view(-1))
+
+
 # WSD schedule as a pure function of tokens seen (the notebook cosine
 # horizon was in micro-iters but stepped per optimizer step, so LR only
 # traversed 25% of the curve). Warmup from 10% of peak, stable, then
@@ -143,7 +172,6 @@ def training_fn(model, optimizer, loader, stop_tokens, resume_ckpt=None, resume_
     global wandb, wandb_run_id
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     model.to(device)
-    criterion = torch.nn.CrossEntropyLoss()
 
     iter_num, opt_step, tokens_seen = 0, 0, 0
     if resume_ckpt:
@@ -216,10 +244,9 @@ def training_fn(model, optimizer, loader, stop_tokens, resume_ckpt=None, resume_
                 if device == 'cuda':
                     with torch.autocast('cuda', dtype=torch.bfloat16):
                         logits, full_aux_loss = model(X)
-                        loss = criterion(logits.view(-1, logits.size(-1)), y.view(-1))
                 else:
                     logits, full_aux_loss = model(X)
-                    loss = criterion(logits.view(-1, logits.size(-1)), y.view(-1))
+                loss = cross_entropy(logits, y)
                 if full_aux_loss is not None:
                     loss = loss + aux_loss_weight * full_aux_loss  # aux loss averaged over MoE layers
                 (loss / gradient_acc_steps).backward()
@@ -256,7 +283,7 @@ def training_fn(model, optimizer, loader, stop_tokens, resume_ckpt=None, resume_
                                 l_out, a_l = model(X_v)
                         else:
                             l_out, a_l = model(X_v)
-                        v_loss = criterion(l_out.view(-1, l_out.size(-1)), Y_v.view(-1))
+                        v_loss = cross_entropy(l_out, Y_v)
                         if a_l is not None:
                             v_loss = v_loss + aux_loss_weight * a_l
                         losses.append(v_loss)
@@ -309,7 +336,8 @@ if __name__ == '__main__':
     with open(args.config, 'r') as f:
         config = json.load(f)
     if args.phase == 'extension':
-        config['block_size'], config['batch_size'] = 16384, 1
+        # 1 x 16384 x accum 4 = same 65536 tokens/step as bulk 2 x 4096 x 8
+        config['block_size'], config['batch_size'], config['gradient_acc_steps'] = 16384, 1, 4
     if args.total_tokens is not None:
         config['total_tokens'] = args.total_tokens
     print(config)
@@ -327,8 +355,8 @@ if __name__ == '__main__':
     dropout = config.get("dropout", 0.0)
 
     # training specific
-    batch_size = config.get("batch_size", 4)
-    gradient_acc_steps = config.get("gradient_acc_steps", 4)
+    batch_size = config.get("batch_size", 2)
+    gradient_acc_steps = config.get("gradient_acc_steps", 8)
     log_interval = config.get("log_interval", 100)
     eval_interval = config.get("eval_interval", 5000)
     eval_iters = config.get("eval_iters", 20)

@@ -1,6 +1,6 @@
 {
     "aux_loss_weight": 0.01,
-    "batch_size": 4,
+    "batch_size": 2,
     "beta1": 0.9,
     "beta2": 0.95,
     "block_size": 4096,
@@ -35,7 +35,7 @@
     "eval_interval": 5000,
     "eval_iters": 20,
     "grad_clip": 1.0,
-    "gradient_acc_steps": 4,
+    "gradient_acc_steps": 8,
     "keep_checkpoints": 2,
     "log_interval": 100,
     "lr": 0.0005,
@@ -51,7 +51,7 @@
     "vocab_size": 50304,
     "warmup_steps": 900,
     "weight_decay": 0.01,
-    "wandb_base_url": "https://forge.coreweave.com/wandb",
+    "wandb_base_url": "https://api.forge.coreweave.com",
     "wandb_entity": "bhargav-kulkarni00-qualcomm",
     "wandb_project": "pretrain",
     "wandb_run_name": null
