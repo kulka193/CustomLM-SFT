@@ -12,22 +12,22 @@
         {
             "name": "fineweb_edu",
             "suffix": "_fweb",
-            "weight": 0.55
+            "weight": 0.3
         },
         {
             "name": "OpenWebText",
             "suffix": "_owt",
-            "weight": 0.1
+            "weight": 0.4
         },
         {
             "name": "finemath4",
             "suffix": "_fmath4",
-            "weight": 0.08
+            "weight": 0.1
         },
         {
             "name": "ultratextbooks2",
             "suffix": "_utb2",
-            "weight": 0.05
+            "weight": 0.2
         }
     ],
     "decay_tokens": 1000000000,
@@ -38,8 +38,8 @@
     "gradient_acc_steps": 4,
     "keep_checkpoints": 2,
     "log_interval": 100,
-    "lr": 0.0004,
-    "min_lr": 4e-05,
+    "lr": 0.0005,
+    "min_lr": 5e-05,
     "model_dir": "./checkpoints",
     "num_experts": 16,
     "num_heads": 16,
