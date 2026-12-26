@@ -50,5 +50,9 @@
     "total_tokens": 6500000000,
     "vocab_size": 50304,
     "warmup_steps": 900,
-    "weight_decay": 0.01
+    "weight_decay": 0.01,
+    "wandb_base_url": "https://forge.coreweave.com/wandb",
+    "wandb_entity": "bhargav-kulkarni00-qualcomm",
+    "wandb_project": "pretrain",
+    "wandb_run_name": null
 }

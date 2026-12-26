@@ -15,6 +15,12 @@ import numpy as np
 import torch
 from model_moe import MoETransformer
 
+try:
+    import wandb
+except ImportError:
+    wandb = None
+wandb_run_id = None  # set from checkpoint on resume, kept even if logging is off
+
 
 class AsyncMultiSourceDataLoader:
     def __init__(self, data_dir, block_size, batch_size, data_sources, data_weights, queue_size=10, seed=1337):
@@ -114,6 +120,7 @@ def save_checkpoint(model, optimizer, loader, iter_num, opt_step, tokens_seen):
         "iter_num": iter_num,
         "opt_step": opt_step,
         "tokens_seen": tokens_seen,
+        "wandb_run_id": wandb.run.id if wandb is not None and wandb.run is not None else wandb_run_id,
         "rng_state": {
             "python": torch.ByteTensor(list(pickle.dumps(random.getstate()))),
             "numpy": torch.ByteTensor(list(pickle.dumps(np.random.get_state()))),
@@ -133,6 +140,7 @@ def save_checkpoint(model, optimizer, loader, iter_num, opt_step, tokens_seen):
 
 
 def training_fn(model, optimizer, loader, stop_tokens, resume_ckpt=None, resume_tokens=None):
+    global wandb, wandb_run_id
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     model.to(device)
     criterion = torch.nn.CrossEntropyLoss()
@@ -145,6 +153,7 @@ def training_fn(model, optimizer, loader, stop_tokens, resume_ckpt=None, resume_
             optimizer.load_state_dict(loaded["optimizer"])
             iter_num, opt_step = loaded["iter_num"], loaded["opt_step"]
             tokens_seen = loaded["tokens_seen"]
+            wandb_run_id = loaded.get("wandb_run_id")
             rng_state = loaded.get("rng_state")
             if rng_state:
                 random.setstate(pickle.loads(bytes(rng_state["python"].tolist())))
@@ -169,6 +178,26 @@ def training_fn(model, optimizer, loader, stop_tokens, resume_ckpt=None, resume_
     if resume_tokens is not None and resume_ckpt:
         tokens_seen = resume_tokens
         opt_step = tokens_seen // tokens_per_step
+
+    # Curves vs iter_num (step=iter_num below); tokens_seen also logged
+    # so the x-axis can be switched to tokens in the wandb UI. A resumed
+    # checkpoint reattaches to its wandb run, so dead Colab sessions and
+    # the 16K extension continue the same curves. Missing wandb / no
+    # login just disables logging, training is unaffected.
+    if wandb is not None and wandb_project:
+        try:
+            # Auth via WANDB_API_KEY env / wandb login, never hardcoded.
+            # Custom host (CoreWeave) via WANDB_BASE_URL env or config.
+            base_url = os.environ.get('WANDB_BASE_URL') or config.get('wandb_base_url')
+            wandb.init(project=wandb_project, entity=wandb_entity, name=wandb_run_name,
+                       config=config, id=wandb_run_id,
+                       resume='allow' if wandb_run_id else None,
+                       settings=wandb.Settings(base_url=base_url) if base_url else None)
+        except Exception as e:
+            print(f'wandb disabled: {e}')
+            wandb = None
+    else:
+        wandb = None
 
     loader.start()
     model.train()
@@ -211,6 +240,9 @@ def training_fn(model, optimizer, loader, stop_tokens, resume_ckpt=None, resume_
                       f'Avg Loss: {current_avg_loss:.4f}, LR: {lr_now:.3e}, {tok_s:,.0f} tok/s', flush=True)
                 with open(os.path.join(model_dir, 'training_log.txt'), 'a') as f:
                     f.write(f'Step {opt_step}, Tokens {tokens_seen/1e9:.3f}B, Avg Loss: {current_avg_loss:.4f}, LR: {lr_now:.3e}\n')
+                if wandb is not None:
+                    wandb.log({'train/loss': current_avg_loss, 'lr': lr_now,
+                               'tokens_seen': tokens_seen, 'opt_step': opt_step}, step=iter_num)
 
             if iter_num % eval_interval < gradient_acc_steps and loader.val_memmaps:
                 @torch.no_grad()
@@ -232,8 +264,13 @@ def training_fn(model, optimizer, loader, stop_tokens, resume_ckpt=None, resume_
                     return torch.stack(losses).mean().item()
 
                 # Per-source val loss; sources without val_*.bin are skipped.
-                val_str = ', '.join(f'{s}={estimate_loss(s):.4f}' for s in data_sources if s in loader.val_memmaps)
+                val_losses = {s: estimate_loss(s) for s in data_sources if s in loader.val_memmaps}
+                val_str = ', '.join(f'{s}={v:.4f}' for s, v in val_losses.items())
                 print(f'Val Loss @ {tokens_seen/1e9:.3f}B tokens: {val_str}', flush=True)
+                if wandb is not None:
+                    wandb.log({**{f'val/{s.lstrip("_")}': v for s, v in val_losses.items()},
+                               'val/loss': sum(val_losses.values()) / len(val_losses),
+                               'lr': lr_now, 'tokens_seen': tokens_seen}, step=iter_num)
 
             if tokens_seen >= next_ckpt_at:
                 save_checkpoint(model, optimizer, loader, iter_num, opt_step, tokens_seen)
@@ -242,9 +279,13 @@ def training_fn(model, optimizer, loader, stop_tokens, resume_ckpt=None, resume_
         print('Interrupted, saving checkpoint...')
         save_checkpoint(model, optimizer, loader, iter_num, opt_step, tokens_seen)
         loader.close()
+        if wandb is not None:
+            wandb.finish()
         return
     save_checkpoint(model, optimizer, loader, iter_num, opt_step, tokens_seen)
     loader.close()
+    if wandb is not None:
+        wandb.finish()
     print(f'Training complete at {tokens_seen/1e9:.3f}B tokens.')
 
 
@@ -258,6 +299,10 @@ if __name__ == '__main__':
     parser.add_argument('--stop-tokens', type=int, default=None)
     parser.add_argument('--data-dir', default=None)
     parser.add_argument('--model-dir', default=None)
+    parser.add_argument('--wandb-project', default=None)
+    parser.add_argument('--wandb-entity', default=None)
+    parser.add_argument('--wandb-run-name', default=None)
+    parser.add_argument('--no-wandb', action='store_true')
     args = parser.parse_args()
 
     # Load configurations from moe_config.json
@@ -303,6 +348,9 @@ if __name__ == '__main__':
 
     data_dir = args.data_dir or config.get("data_dir", "./data")
     model_dir = args.model_dir or config.get("model_dir", "./checkpoints")
+    wandb_project = None if args.no_wandb else (args.wandb_project or config.get("wandb_project", "pretrain"))
+    wandb_entity = args.wandb_entity or config.get("wandb_entity", "bhargav-kulkarni00-qualcomm")
+    wandb_run_name = args.wandb_run_name or config.get("wandb_run_name")
     os.makedirs(model_dir, exist_ok=True)
     data_sources = [s["suffix"] for s in config["data_sources"] if s["weight"] > 0]
     data_weights = [s["weight"] for s in config["data_sources"] if s["weight"] > 0]
