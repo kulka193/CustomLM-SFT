@@ -230,9 +230,42 @@ class MoETransformer(nn.Module):
 
         self.ln_f = RMSNorm(d_model)
         self.head = nn.Linear(d_model, vocab_size, bias=False)
-        # Weight Tying: share weights between embedding and output layer
-        self.head.weight = self.token_emb.weight
         self.max_seq_len = max_seq_len
+
+        # Proper weight initialization. Without this, nn.Embedding
+        # defaults to N(0, 1) and the tied head produces initial
+        # logits with std ~sqrt(d_model), so the starting loss is
+        # ~200 instead of ~ln(vocab_size) and early training is
+        # wasted just shrinking the logit scale.
+        self.apply(self._init_weights)
+        # Scaled init for projections that write into the residual
+        # stream (attention out, expert/dense MLP down), so residual
+        # variance does not grow with depth.
+        for name, submodule in self.named_modules():
+            if isinstance(submodule, nn.Linear) and (
+                name.endswith("attn.out_linear")
+                or name.endswith(".net.2")   # Expert down projection
+                or name.endswith(".ffn.3")   # dense MLP down projection
+            ):
+                torch.nn.init.normal_(
+                    submodule.weight, mean=0.0,
+                    std=0.02 / (2 * num_layers) ** 0.5)
+            elif name.endswith("moe.router.gate"):
+                # Extra-small gate init so initial routing is
+                # near-uniform (aux loss starts at ~1.0)
+                torch.nn.init.normal_(submodule.weight, mean=0.0, std=0.005)
+        # Weight Tying: share weights between embedding and output
+        # layer (after init, so the shared weight is initialized once)
+        self.head.weight = self.token_emb.weight
+
+    def _init_weights(self, module):
+        # RMSNorm weights stay at ones.
+        if isinstance(module, nn.Linear):
+            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            if module.bias is not None:
+                torch.nn.init.zeros_(module.bias)
+        elif isinstance(module, nn.Embedding):
+            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
     def forward(self, idx, valid_mask=None):
         batch_size, seq_len = idx.shape
