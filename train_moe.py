@@ -218,8 +218,7 @@ def training_fn(model, optimizer, loader, stop_tokens, resume_ckpt=None, resume_
             # Custom host (CoreWeave) via WANDB_BASE_URL env or config.
             base_url = os.environ.get('WANDB_BASE_URL') or config.get('wandb_base_url')
             wandb.init(project=wandb_project, entity=wandb_entity, name=wandb_run_name,
-                       config=config, id=wandb_run_id,
-                       resume='allow' if wandb_run_id else None,
+                       config=config,
                        settings=wandb.Settings(base_url=base_url) if base_url else None)
         except Exception as e:
             print(f'wandb disabled: {e}')
