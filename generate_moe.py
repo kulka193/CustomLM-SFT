@@ -30,39 +30,6 @@ warnings.filterwarnings("ignore")
 }
 '''
 
-# GPT-2 uses byte-level BPE. Multi-byte UTF-8 characters are split
-# across multiple tokens.
-#
-#  447, 250, 251 -> 0xE2 0x80 0x9C -> U+201C left double quote  -> 22  (")
-#  447, 250, 252 -> 0xE2 0x80 0x9D -> U+201D right double quote -> 22  (")
-#  447, 250, 223 -> 0xE2 0x80 0x98 -> U+2018 left single quote  -> 6   (')
-#  447, 250, 224 -> 0xE2 0x80 0x99 -> U+2019 right single quote -> 6   (')
-#  447, 250, 218 -> 0xE2 0x80 0x93 -> U+2013 en dash            -> 12  (-)
-#  447, 250, 219 -> 0xE2 0x80 0x94 -> U+2014 em dash            -> 438 (--)
-#  447, 250, 241 -> 0xE2 0x80 0xA6 -> U+2026 ellipsis           -> 986 (...)
-_TOKEN_SEQ_REPLACEMENTS = [
-    ([447, 250], [1]),
-    ([447, 251], [1]),
-    ([447, 252], [11]),
-    ([447, 247], [705])
-]
-
-def replace_token_sequences(tokens: list) -> list:
-    for seq, replacement in _TOKEN_SEQ_REPLACEMENTS:
-        seq_len = len(seq)
-        result = []
-        i = 0
-        while i < len(tokens):
-            if tokens[i:i + seq_len] == seq:
-                result.extend(replacement)
-                i += seq_len
-            else:
-                result.append(tokens[i])
-                i += 1
-        tokens = result
-    return tokens
-
-
 class ModelMOEConfig:
     DEFAULT_CONFIG_PATH = "moe_config.json"
 
@@ -136,7 +103,7 @@ def parse_arguments():
     parser.add_argument(
         '--val-suffix',
         type=str,
-        default='owt',
+        default='_owt',
         help='Suffix for val.bin filename (default: "")'
     )
 
@@ -177,8 +144,8 @@ def parse_arguments():
     parser.add_argument(
         '--temperature',
         type=float,
-        default=0.95,
-        help='Sampling temperature (default: 0.95)'
+        default=0.8,
+        help='Sampling temperature (default: 0.8)'
     )
     parser.add_argument(
         '--top-k',
@@ -189,14 +156,20 @@ def parse_arguments():
     parser.add_argument(
         '--top-p',
         type=float,
-        default=0.0,
-        help='Top-p (nucleus) sampling parameter (default: 0.0, disabled)'
+        default=0.9,
+        help='Top-p (nucleus) sampling parameter (default: 0.9)'
     )
     parser.add_argument(
         '--repetition-penalty',
         type=float,
         default=1.0,
         help='Repetition penalty (default: 1.0, disabled)'
+    )
+    parser.add_argument(
+        '--seed',
+        type=int,
+        default=None,
+        help='Random seed for sampling (default: None)'
     )
     parser.add_argument(
         '--device',
@@ -208,51 +181,30 @@ def parse_arguments():
     
     return parser.parse_args()
 
-def load_model(model_path, config, device, map_to="cpu"):
+def load_model(model_path, config, device):
     """Load trained model from checkpoint."""
     model = MoETransformer(
         config.vocab_size, config.d_model, config.num_heads,
         config.d_ff, config.num_layers, config.num_experts,
-        max_seq_len=config.block_size, top_k=2, dropout=0.0  # no dropout at inference
+        max_seq_len=config.block_size, top_k=config.top_k,
+        dropout=0.0, rope_theta=config.rope_theta  # no dropout at inference
     )
-    model.load_state_dict(
-        torch.load(model_path, weights_only=True, map_location=map_to),
-        strict=True
-    )
+    # train_moe.py checkpoints wrap weights with optimizer/RNG state;
+    # load on CPU and keep only the weights so the full checkpoint
+    # (incl. AdamW moments) never lands on the GPU.
+    loaded = torch.load(model_path, weights_only=True, map_location="cpu")
+    state = loaded["model"] if isinstance(loaded, dict) and "model" in loaded else loaded
+    model.load_state_dict(state, strict=True)
+    del loaded, state
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    model.to(device, dtype=dtype)
+    model.eval()
     return model
 
 def get_model_size_mb(model):
     """Calculate model size in megabytes."""
     total_size = sum(p.numel() * p.element_size() for p in model.parameters())
     return total_size / (1024 * 1024)
-
-
-def format_expert_percentages(percentages, columns=4):
-    percentage_strings = [
-        f"E{i:02d}: {pct:5.1f}%" for i, pct in enumerate(percentages)
-    ]
-    rows = [
-        "  " + " | ".join(percentage_strings[i:i + columns])
-        for i in range(0, len(percentage_strings), columns)
-    ]
-    return "\n".join(rows)
-
-
-def print_expert_usage(model):
-    if not hasattr(model, "get_expert_usage_percentages"):
-        return
-
-    aggregate_percentages, layer_percentages = model.get_expert_usage_percentages()
-    if aggregate_percentages is None:
-        print("Expert utilization: no MoE routing data collected")
-        return
-
-    print("Expert utilization across generated inference calls:")
-    print(format_expert_percentages(aggregate_percentages))
-    print("Per MoE layer:")
-    for layer_idx, percentages in layer_percentages:
-        print(f"  Layer {layer_idx}:")
-        print(format_expert_percentages(percentages))
 
 
 def get_val_prompt(data_dir, suffix, prompt_len, device):
@@ -298,6 +250,9 @@ def generate_tokens(
         # MoETransformer returns (logits, aux_loss) — aux_loss ignored at inference
         logits, _ = model(input_tokens)
         logits = logits[:, -1, :]  # (1, vocab_size)
+        # vocab_size is padded past the 50257 GPT-2 tokens; never sample pad rows
+        if logits.size(-1) > 50257:
+            logits[:, 50257:] = -float('Inf')
 
         if temperature <= 0:
             # Greedy decoding
@@ -360,6 +315,8 @@ def main():
         print("Error: Must provide either a 'prompt' argument or '--from-val'.")
         sys.exit(1)
 
+    if args.seed is not None:
+        torch.manual_seed(args.seed)
     device = torch.device(args.device)
     enc = tiktoken.get_encoding("gpt2")
     decode = lambda l: enc.decode(l)
@@ -367,8 +324,7 @@ def main():
     # Load config and model
     print(f"Loading model from {args.model_path}...")
     config = ModelMOEConfig.from_json(args.config)
-    model = load_model(args.model_path, config, device, map_to=args.device)
-    model.to(device)
+    model = load_model(args.model_path, config, device)
 
     model_size = get_model_size_mb(model)
     print(f"Model size: {model_size:.2f} MB")
@@ -384,7 +340,7 @@ def main():
     if args.from_val:
         print(f"Sampling {args.prompt_len} tokens from val.bin in '{args.data_dir}'...")
         input_tokens = get_val_prompt(args.data_dir, args.val_suffix, args.prompt_len, device)
-        seed_tokens = replace_token_sequences(input_tokens[0].tolist())
+        seed_tokens = input_tokens[0].tolist()
         print(f"[Seed from val.bin]:")
         print(decode(seed_tokens), end="", flush=True)
     else:
@@ -392,16 +348,12 @@ def main():
         input_tokens = torch.tensor(
             start_ids, dtype=torch.long, device=device
         )[None, ...]
-        print(decode(replace_token_sequences(start_ids)), end="", flush=True)
+        print(decode(start_ids), end="", flush=True)
     print("\n" + "=" * 50 + "\nModel's generated tokens\n" + "=" * 50)
     # Generate tokens
     start_time = time.time()
     token_count = 0
     all_tokens = []
-    if hasattr(model, "set_expert_usage_tracking"):
-        model.reset_expert_usage()
-        model.set_expert_usage_tracking(True)
-
     generator = generate_tokens(
         model=model,
         tokens=input_tokens,
@@ -419,25 +371,18 @@ def main():
         all_tokens.append(token.item())
         token_count += 1
 
-        # Replace multi-token UTF-8 byte sequences with single ASCII tokens
-        # before decoding - handles curly quotes, dashes, ellipsis cleanly
-        clean_tokens = replace_token_sequences(all_tokens)
-        full_decoded = decode(clean_tokens)
+        full_decoded = decode(all_tokens)
 
         # Print only the newly added suffix since last iteration
         print(full_decoded[prev_len:], end="", flush=True)
         prev_len = len(full_decoded)
 
-    if hasattr(model, "set_expert_usage_tracking"):
-        model.set_expert_usage_tracking(False)
-    
     total_duration = time.time() - start_time
     tokens_per_second = token_count / total_duration if total_duration > 0 else 0
     #print("\n"," ".join([str(token) for token in all_tokens]))
     print("\n" + "=" * 50)
     print(f"Generated {token_count} tokens in {total_duration:.2f} seconds")
     print(f"Speed: {tokens_per_second:.2f} tokens/second")
-    print_expert_usage(model)
 
 if __name__ == "__main__":
     main()
