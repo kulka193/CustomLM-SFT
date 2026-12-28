@@ -101,28 +101,40 @@ class MoELayer(nn.Module):
         flat_x = x.view(-1, d_model)
         flat_indices = topk_indices.view(-1, self.top_k)
         flat_weights = topk_weights.view(-1, self.top_k)
-        flat_valid = None
         if valid_mask is not None:
             flat_valid = valid_mask.to(device=x.device, dtype=torch.bool).reshape(-1)
+            flat_weights = flat_weights * flat_valid.unsqueeze(1).to(flat_weights.dtype)
 
-        combined_output = torch.zeros_like(flat_x)
+        # Sort every (token, k) assignment by expert once, so each expert
+        # gets one contiguous slice. The old loop ran torch.where +
+        # .numel() per expert: numel() syncs the GPU, so 32 experts x
+        # 14 MoE layers x 8 accum steps meant 3,584 pipeline-stalling
+        # syncs per optimizer step. This version syncs once per layer
+        # (the bincount .tolist()). Same parameters, same math, so
+        # checkpoints load unchanged either way.
+        flat_assignments = flat_indices.reshape(-1)
+        order = torch.argsort(flat_assignments, stable=True)
+        counts = torch.bincount(
+            flat_assignments, minlength=self.num_experts
+        ).tolist()
+        token_idx = order // self.top_k
+        expert_input = flat_x[token_idx]
 
-        # Optimized gather/scatter processing
-        for i, expert in enumerate(self.experts):
-            # Find indices where this expert is selected
-            selected = flat_indices == i
-            if flat_valid is not None:
-                selected = selected & flat_valid.unsqueeze(1)
-            token_idx, k_idx = torch.where(selected)
-            if token_idx.numel() > 0:
-                # Gather inputs for the expert
-                expert_input = flat_x[token_idx]
-                # Compute expert output
-                expert_output = expert(expert_input)
-                # Scale by routing weights
-                expert_output = expert_output * flat_weights[token_idx, k_idx].unsqueeze(-1)
-                # Scatter add the results back to the combined output (index_add_ is faster and safer than +=)
-                combined_output.index_add_(0, token_idx, expert_output)
+        outputs = []
+        start = 0
+        for expert, count in zip(self.experts, counts):
+            if count:
+                outputs.append(expert(expert_input[start:start + count]))
+            start += count
+        expert_output = torch.cat(outputs, dim=0)
+
+        expert_output = expert_output * flat_weights.reshape(-1)[order].unsqueeze(-1)
+        # Undo the sort, then sum the top_k contributions per token.
+        inverse_order = torch.empty_like(order)
+        inverse_order[order] = torch.arange(order.numel(), device=x.device)
+        combined_output = expert_output[inverse_order].view(
+            -1, self.top_k, d_model
+        ).sum(dim=1)
 
         return combined_output.view(batch_size, seq_len, d_model), aux_loss
 
